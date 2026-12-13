@@ -76,5 +76,5 @@ El autocompletado sugiere modelos de OpenRouter y, tras escribir el modelo, sus 
 
 - El cambio vale solo para la sesión actual y no escribe `config.yml`. Para fijarlo siempre, usa `modelRoles` con `@` en `~/.omp/agent/config.yml`.
 - Si omp no conoce el modelo en su lista de OpenRouter, el comando da error. Prueba `omp models refresh` y repite.
-- Los sufijos de variante (`:free`, `:nitro`) se quitan solo para validar el proveedor.
+- El id se valida tal cual, sufijo incluido (`:free`, `:nitro`). Si esa consulta no trae proveedores, se usa el modelo base.
 - Necesita una API key de OpenRouter configurada (`OPENROUTER_API_KEY` o `/login`).

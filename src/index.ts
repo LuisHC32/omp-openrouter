@@ -86,7 +86,7 @@ export function parseArgs(raw: string): ParsedArgs {
 	return out;
 }
 
-/** Quita el sufijo de variante (`:free`, `:nitro`, `:thinking`) para consultar la API de endpoints. */
+/** Quita el sufijo de variante (`:free`, `:nitro`, `:thinking`). Solo se usa si el id exacto no trae endpoints. */
 export function baseModelSlug(model: string): string {
 	const colon = model.indexOf(":");
 	return colon === -1 ? model : model.slice(0, colon);
@@ -140,16 +140,15 @@ export function parseEndpointsResponse(body: unknown): OpenRouterEndpoint[] {
 	return out;
 }
 
-export async function fetchEndpoints(
+async function fetchEndpointList(
 	model: string,
-	fetchImpl: typeof fetch = fetch,
+	fetchImpl: typeof fetch,
 	signal?: AbortSignal,
 ): Promise<EndpointsResult> {
-	const slug = baseModelSlug(model).split("/").map(encodeURIComponent).join("/");
-	const url = `${ENDPOINTS_URL}/${slug}/endpoints`;
 	try {
 		const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
-		const res = await fetchImpl(url, {
+		const slug = model.split("/").map(encodeURIComponent).join("/");
+		const res = await fetchImpl(`${ENDPOINTS_URL}/${slug}/endpoints`, {
 			headers: { Accept: "application/json" },
 			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 		});
@@ -159,6 +158,30 @@ export async function fetchEndpoints(
 	} catch (err) {
 		return { kind: "unavailable", reason: err instanceof Error ? err.message : String(err) };
 	}
+}
+
+/**
+ * Consulta el id tal cual. Si lleva sufijo (`:free`) y esa respuesta no trae
+ * proveedores (lista vacia o 404), repite con el modelo base.
+ *
+ * Casi todos los modelos publican los proveedores en el id sin sufijo
+ * (`deepseek/deepseek-chat:free` → vacio, el base tiene endpoints). Algunos
+ * `:free` son un modelo aparte y el base no tiene ninguno
+ * (`meta/muse-ember-1.1:free` tiene `google-vertex/global`; el base devuelve []).
+ */
+export async function fetchEndpoints(
+	model: string,
+	fetchImpl: typeof fetch = fetch,
+	signal?: AbortSignal,
+): Promise<EndpointsResult> {
+	const exact = await fetchEndpointList(model, fetchImpl, signal);
+	const base = baseModelSlug(model);
+	const empty = exact.kind === "ok" && exact.endpoints.length === 0;
+	if (base === model || (exact.kind !== "not-found" && !empty)) return exact;
+	const fallback = await fetchEndpointList(base, fetchImpl, signal);
+	if (fallback.kind === "ok" && fallback.endpoints.length > 0) return fallback;
+	if (exact.kind === "not-found") return fallback;
+	return exact;
 }
 
 function fmtCtx(n: number | undefined): string | undefined {
@@ -205,7 +228,7 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 	};
 
 	const prefetchEndpoints = (model: string) => {
-		const key = baseModelSlug(model);
+		const key = model;
 		const hit = cache.endpoints.get(key);
 		if ((hit && Date.now() - hit.at < CACHE_TTL_MS) || cache.inflight.has(key)) return;
 		cache.inflight.add(key);
@@ -249,7 +272,7 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 			const typedProvider = text.slice(space).trim().replace(/^@/, "").toLowerCase();
 			if (/\s/.test(text.slice(space).trim())) return null;
 			prefetchEndpoints(model);
-			const hit = cache.endpoints.get(baseModelSlug(model));
+			const hit = cache.endpoints.get(model);
 			if (!hit || !hit.ok) return null;
 			const tags = ["auto", ...hit.tags].filter(t => t.toLowerCase().includes(typedProvider));
 			return tags.slice(0, MAX_COMPLETIONS).map(tag => ({
@@ -296,7 +319,7 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 		}
 		let provider = parsed.provider;
 		if (result.kind === "ok") {
-			cache.endpoints.set(baseModelSlug(modelId), { at: Date.now(), ok: true, tags: result.endpoints.map(e => e.tag) });
+			cache.endpoints.set(modelId, { at: Date.now(), ok: true, tags: result.endpoints.map(e => e.tag) });
 			if (provider) {
 				const matched = matchProvider(provider, result.endpoints);
 				if (!matched) {
