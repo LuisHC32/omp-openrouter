@@ -1,7 +1,7 @@
 {
   "name": "omp-openrouter",
-  "version": "0.1.0",
-  "description": "Comando /openrouter para Oh My Pi (omp): elige un modelo de OpenRouter y fija su proveedor",
+  "version": "0.2.0",
+  "description": "Selector y comando /openrouter para Oh My Pi (omp): elige un modelo de OpenRouter y fija su proveedor",
   "type": "module",
   "main": "./src/index.ts",
   "keywords": ["omp", "oh-my-pi", "openrouter", "extension", "plugin"],
@@ -13,7 +13,7 @@
     "extensions": ["./src/index.ts"]
   },
   "devDependencies": {
-    "@oh-my-pi/pi-coding-agent": "19.2.1",
+    "@oh-my-pi/pi-coding-agent": "19.8.12",
     "@types/bun": "latest",
     "typescript": "^5.6.0"
   }

@@ -1,6 +1,8 @@
 # omp-openrouter
 
-Extensión para **Oh My Pi (`omp`)** que agrega el comando `/openrouter`. Cambia el modelo activo de la sesión a un modelo de OpenRouter y fija el proveedor (endpoint) que lo sirve. Equivale a elegir `openrouter/<modelo>@<proveedor>`, pero con un comando, porque `/model <texto>` en omp no acepta argumentos.
+Extensión para **Oh My Pi (`omp`)** que agrega el comando `/openrouter` y, al elegir un modelo de OpenRouter, un segundo selector de proveedor. Cambia el modelo activo de la sesión y fija el endpoint que lo sirve. Equivale a elegir `openrouter/<modelo>@<proveedor>`.
+
+Funciona en la terminal de omp y en **Tern**: el comando, el selector de proveedor y las notificaciones usan la interfaz de omp, que Tern también muestra.
 
 No instala dependencias en runtime. Solo usa la API de extensiones de omp y consulta la API pública de OpenRouter para validar el proveedor.
 
@@ -56,10 +58,12 @@ omp plugin uninstall omp-openrouter
 /openrouter
 ```
 
+Si eliges un modelo de OpenRouter en el selector de modelos, se abre otro selector con **Auto** y los endpoints de ese modelo. Esc deja el routing automático. Los modelos que no son de OpenRouter no abren ese paso. En la búsqueda se puede pegar el tag del proveedor.
+
 - `/openrouter <modelo> <proveedor>`: usa ese modelo y solo ese proveedor. Si el proveedor cae, la petición falla y no pasa a otro.
 - `/openrouter <modelo>` o con `auto`: sin proveedor fijo, OpenRouter elige el endpoint.
 - `/openrouter @<proveedor>`: cambia solo el proveedor del modelo actual, si es de OpenRouter.
-- `/openrouter`: muestra el modelo actual y cómo usar el comando.
+- `/openrouter`: si el modelo actual es de OpenRouter, abre el selector de proveedor. Si no, muestra el modelo actual y cómo usar el comando.
 
 El proveedor es el `tag` del endpoint en OpenRouter (por ejemplo `pearl-research/fp8`, `deepinfra/fp8`). También se acepta el nombre base (`deepinfra`). El comando lo valida contra `https://openrouter.ai/api/v1/models/<modelo>/endpoints`. Si no existe, muestra los parecidos o la lista completa. Si no hay red, avisa y sigue sin validar.
 
@@ -75,6 +79,7 @@ El autocompletado sugiere modelos de OpenRouter y, tras escribir el modelo, sus 
 ## Límites
 
 - El cambio vale solo para la sesión actual y no escribe `config.yml`. Para fijarlo siempre, usa `modelRoles` con `@` en `~/.omp/agent/config.yml`.
+- omp no avisa a las extensiones cuando cambia el modelo. El segundo selector aparece un instante después, y solo en la sesión principal con interfaz.
 - Si omp no conoce el modelo en su lista de OpenRouter, el comando da error. Prueba `omp models refresh` y repite.
 - El id se valida tal cual, sufijo incluido (`:free`, `:nitro`). Si esa consulta no trae proveedores, se usa el modelo base.
 - Necesita una API key de OpenRouter configurada (`OPENROUTER_API_KEY` o `/login`).

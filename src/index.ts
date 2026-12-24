@@ -4,24 +4,32 @@
  * Cambia el modelo activo de la sesion a un modelo de OpenRouter y fija el
  * proveedor (endpoint) de OpenRouter, igual que `openrouter/<modelo>@<proveedor>`.
  *
+ * Tras elegir un modelo de OpenRouter en el selector, abre un segundo picker
+ * con Auto y los endpoints de ese modelo. `/openrouter` sin argumentos abre
+ * el mismo picker para el modelo actual.
+ *
  * Ejemplos:
  *   /openrouter deepseek/deepseek-v4.1-flash-1017 pearl-research/fp8
  *   /openrouter deepseek/deepseek-v4.1-flash-1017            (routing automatico)
  *   /openrouter deepseek/deepseek-v4.1-flash-1017@pearl-research/fp8
  *   /openrouter @pearl-research/fp8                          (solo cambia proveedor del modelo actual)
+ *   /openrouter                                              (picker del modelo actual)
  *
  * Instalacion: `omp plugin install github:<usuario>/omp-openrouter` (ver README.md).
  *
  * API usada (docs/extensions.md y packages/coding-agent/src/extensibility/extensions/types.ts):
  *   pi.registerCommand, pi.on("session_start"), pi.setModel, ctx.models.resolve,
- *   ctx.models.list, ctx.models.current, ctx.ui.notify.
+ *   ctx.models.list, ctx.models.current, ctx.ui.notify, ctx.ui.searchSelect, ctx.ui.custom.
  */
-import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { choiceMatches, openProviderPicker } from "./provider-picker";
 
 const ENDPOINTS_URL = "https://openrouter.ai/api/v1/models";
 const FETCH_TIMEOUT_MS = 8000;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_COMPLETIONS = 30;
+const MODEL_WATCH_MS = 400;
+const AUTO_CHOICE = "auto";
 
 export interface OpenRouterEndpoint {
 	tag: string;
@@ -46,6 +54,13 @@ export interface ParsedArgs {
 	/** true si el usuario pidio explicitamente routing automatico (auto / -). */
 	explicitAuto: boolean;
 	error?: string;
+}
+
+export interface ProviderChoice {
+	/** `auto` o el tag del endpoint. */
+	id: string;
+	label: string;
+	description: string;
 }
 
 const AUTO_WORDS = new Set(["auto", "-", "none", "ninguno", "automatico"]);
@@ -209,9 +224,46 @@ export function readPin(model: unknown): string | undefined {
 	return Array.isArray(only) && only.length === 1 && typeof only[0] === "string" ? only[0] : undefined;
 }
 
+/** Identidad del modelo activo, pin incluido, para detectar un cambio de seleccion. */
+export function modelKey(model: unknown): string {
+	const m = model as { provider?: string; id?: string } | undefined;
+	if (!m?.provider || !m.id) return "";
+	const pin = readPin(m);
+	return `${m.provider}/${m.id}${pin ? `@${pin}` : ""}`;
+}
+
+function endpointDetail(e: OpenRouterEndpoint): string {
+	const bits = [e.tag];
+	if (e.quantization && e.quantization !== "unknown") bits.push(e.quantization);
+	const ctx = fmtCtx(e.contextLength);
+	if (ctx) bits.push(ctx);
+	if (e.inputPerM !== undefined && e.outputPerM !== undefined) {
+		bits.push(`$${fmtUsd(e.inputPerM)} / $${fmtUsd(e.outputPerM)}`);
+	}
+	return bits.join(" · ");
+}
+
+/** Filas del picker: Auto primero y despues cada tag de OpenRouter. */
+export function providerChoices(endpoints: OpenRouterEndpoint[]): ProviderChoice[] {
+	const choices: ProviderChoice[] = [
+		{ id: AUTO_CHOICE, label: "Auto", description: "OpenRouter elige el endpoint" },
+	];
+	const used = new Set<string>(["auto"]);
+	for (const endpoint of endpoints) {
+		const name = endpoint.providerName?.trim() || endpoint.tag;
+		let label = `${name} · ${endpoint.tag}`;
+		if (used.has(label.toLowerCase())) label = `${label} · ${choices.length}`;
+		used.add(label.toLowerCase());
+		choices.push({ id: endpoint.tag, label, description: endpointDetail(endpoint) });
+	}
+	return choices;
+}
+
+export { choiceMatches };
+
 interface Cache {
 	modelIds: string[];
-	endpoints: Map<string, { at: number; tags: string[]; ok: boolean }>;
+	endpoints: Map<string, { at: number; tags: string[]; endpoints: OpenRouterEndpoint[]; ok: boolean }>;
 	inflight: Set<string>;
 }
 
@@ -219,12 +271,27 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 	pi.setLabel("OpenRouter routing");
 
 	const cache: Cache = { modelIds: [], endpoints: new Map(), inflight: new Set() };
+	let seenKey = "";
+	let ignoreKey: string | undefined;
+	let prompting = false;
+	let watchGeneration = 0;
+	let watching = false;
+	let liveCtx: ExtensionContext | undefined;
 
 	const refreshModelIds = (ctx: { models: { list(): Array<{ provider: string; id: string }> } }) => {
 		cache.modelIds = ctx.models
 			.list()
 			.filter(m => m.provider === "openrouter")
 			.map(m => m.id);
+	};
+
+	const rememberEndpoints = (model: string, endpoints: OpenRouterEndpoint[]) => {
+		cache.endpoints.set(model, {
+			at: Date.now(),
+			ok: true,
+			tags: endpoints.map(e => e.tag),
+			endpoints,
+		});
 	};
 
 	const prefetchEndpoints = (model: string) => {
@@ -234,13 +301,164 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 		cache.inflight.add(key);
 		void fetchEndpoints(model)
 			.then(res => {
-				cache.endpoints.set(key, {
-					at: Date.now(),
-					ok: res.kind === "ok",
-					tags: res.kind === "ok" ? res.endpoints.map(e => e.tag) : [],
-				});
+				if (res.kind === "ok") rememberEndpoints(key, res.endpoints);
+				else cache.endpoints.set(key, { at: Date.now(), ok: false, tags: [], endpoints: [] });
 			})
 			.finally(() => cache.inflight.delete(key));
+	};
+
+	const cachedEndpoints = async (model: string): Promise<EndpointsResult> => {
+		const hit = cache.endpoints.get(model);
+		if (hit?.ok && Date.now() - hit.at < CACHE_TTL_MS) return { kind: "ok", endpoints: hit.endpoints };
+		const result = await fetchEndpoints(model);
+		if (result.kind === "ok") rememberEndpoints(model, result.endpoints);
+		return result;
+	};
+
+	const noteOwnModel = (ctx: { models: { current(): unknown } }) => {
+		seenKey = modelKey(ctx.models.current());
+		ignoreKey = seenKey;
+	};
+
+	const applyRouting = async (
+		ctx: ExtensionContext,
+		modelId: string,
+		provider: string | undefined,
+		endpoint: OpenRouterEndpoint | undefined,
+	): Promise<boolean> => {
+		const notify = (msg: string, type: "info" | "warning" | "error" = "info") => ctx.ui.notify(msg, type);
+		const spec = `openrouter/${modelId}${provider ? `@${provider}` : ""}`;
+		const model = ctx.models.resolve(spec);
+		if (!model || model.provider !== "openrouter" || model.id.toLowerCase() !== modelId.toLowerCase()) {
+			const found = model ? `${model.provider}/${model.id}` : "nada";
+			notify(
+				`omp no tiene "${modelId}" en su lista de OpenRouter (la busqueda dio ${found}). Prueba \`omp models refresh\` y vuelve a intentar.`,
+				"error",
+			);
+			return false;
+		}
+		if (provider && readPin(model)?.toLowerCase() !== provider.toLowerCase()) {
+			notify(`omp no pudo fijar el proveedor "${provider}" para ${modelId}.`, "error");
+			return false;
+		}
+
+		let ok: boolean;
+		try {
+			ok = await pi.setModel(model);
+		} catch (err) {
+			notify(`No pude cambiar el modelo: ${err instanceof Error ? err.message : String(err)}`, "error");
+			return false;
+		}
+		if (!ok) {
+			notify("No hay API key de OpenRouter configurada (OPENROUTER_API_KEY o /login).", "error");
+			return false;
+		}
+
+		noteOwnModel(ctx);
+		const label = `openrouter/${modelId}${provider ? `@${provider}` : ""}`;
+		const detail = endpoint ? ` (${describeEndpoint(endpoint)})` : "";
+		notify(
+			provider
+				? `Listo: ${label}${detail}\nSolo se usa ese proveedor; si cae, la peticion falla (no pasa a otro).`
+				: `Listo: ${label}\nSin proveedor fijo: OpenRouter elige el endpoint.`,
+		);
+		return true;
+	};
+
+	const pickProvider = async (ctx: ExtensionContext, modelId: string): Promise<string | undefined> => {
+		ctx.ui.setStatus("openrouter-routing", "Cargando proveedores de OpenRouter…");
+		let result: EndpointsResult;
+		try {
+			result = await cachedEndpoints(modelId);
+		} finally {
+			ctx.ui.setStatus("openrouter-routing", undefined);
+		}
+		if (result.kind === "not-found") {
+			ctx.ui.notify(`OpenRouter no tiene el modelo "${modelId}".`, "error");
+			return undefined;
+		}
+		if (result.kind !== "ok") {
+			ctx.ui.notify(`No pude leer los proveedores de ${modelId} (${result.reason}). No cambié el proveedor.`, "warning");
+			return undefined;
+		}
+
+		const choices = providerChoices(result.endpoints);
+		const currentPin = readPin(ctx.models.current());
+		const title = `Proveedor de ${modelId}${currentPin ? ` · ahora @${currentPin}` : ""}`;
+		// searchSelect no inserta el pegado en la busqueda; en la TUI el dialogo propio si.
+		if (ctx.mode === "tui") return openProviderPicker(ctx, title, choices);
+		if (ctx.ui.searchSelect) {
+			return ctx.ui.searchSelect(title, {
+				noun: "proveedores",
+				placeholder: "Buscar proveedor…",
+				minQueryLength: 1,
+				debounceMs: 0,
+				async search(query) {
+					return {
+						items: choices
+							.filter(choice => choiceMatches(choice, query))
+							.map(choice => ({ label: choice.label, description: choice.description, value: choice.id })),
+					};
+				},
+			});
+		}
+		const label = await ctx.ui.select(
+			title,
+			choices.map(choice => ({ label: choice.label, description: choice.description })),
+		);
+		return choices.find(choice => choice.label === label)?.id;
+	};
+
+	const offerProviderPicker = async (ctx: ExtensionContext, modelId: string): Promise<void> => {
+		if (prompting || !ctx.hasUI) return;
+		prompting = true;
+		const generation = ++watchGeneration;
+		try {
+			const picked = await pickProvider(ctx, modelId);
+			if (generation !== watchGeneration || picked === undefined) {
+				noteOwnModel(ctx);
+				return;
+			}
+			if (picked === AUTO_CHOICE) {
+				if (!readPin(ctx.models.current()) && ctx.models.current()?.id === modelId) {
+					noteOwnModel(ctx);
+					ctx.ui.notify(`Listo: openrouter/${modelId}\nSin proveedor fijo: OpenRouter elige el endpoint.`);
+					return;
+				}
+				await applyRouting(ctx, modelId, undefined, undefined);
+				return;
+			}
+			const hit = cache.endpoints.get(modelId);
+			const endpoint = hit?.endpoints.find(e => e.tag === picked);
+			await applyRouting(ctx, modelId, picked, endpoint);
+		} finally {
+			if (generation === watchGeneration) prompting = false;
+		}
+	};
+
+	const watchModel = () => {
+		const ctx = liveCtx;
+		if (!ctx || prompting || !ctx.hasUI || ctx.agent.kind !== "main" || !ctx.isIdle()) return;
+		const current = ctx.models.current();
+		const key = modelKey(current);
+		if (key === seenKey) return;
+		seenKey = key;
+		if (ignoreKey !== undefined && key === ignoreKey) {
+			ignoreKey = undefined;
+			return;
+		}
+		ignoreKey = undefined;
+		if (current?.provider !== "openrouter" || readPin(current)) return;
+		void offerProviderPicker(ctx, current.id);
+	};
+
+	const armWatch = (ctx: ExtensionContext) => {
+		liveCtx = ctx;
+		seenKey = modelKey(ctx.models.current());
+		ignoreKey = undefined;
+		if (watching || !ctx.hasUI || ctx.agent.kind !== "main") return;
+		watching = true;
+		ctx.setInterval(() => watchModel(), MODEL_WATCH_MS);
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -249,6 +467,15 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 		} catch {
 			// la lista de modelos es solo para autocompletar
 		}
+		armWatch(ctx);
+	});
+
+	pi.on("session_switch", async (_event, ctx) => {
+		liveCtx = ctx;
+		seenKey = modelKey(ctx.models.current());
+		ignoreKey = undefined;
+		watchGeneration++;
+		prompting = false;
 	});
 
 	pi.registerCommand("openrouter", {
@@ -293,6 +520,10 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 
 		const current = ctx.models.current();
 		if (!parsed.model && !parsed.provider && !parsed.explicitAuto) {
+			if (current?.provider === "openrouter" && ctx.hasUI) {
+				await offerProviderPicker(ctx, current.id);
+				return;
+			}
 			const pin = readPin(current);
 			const now = current ? `${current.provider}/${current.id}${pin ? `@${pin}` : ""}` : "(ninguno)";
 			return notify(
@@ -310,62 +541,38 @@ export default function openrouterRouting(pi: ExtensionAPI) {
 		}
 
 		refreshModelIds(ctx);
-
-		// 1) Validar contra OpenRouter (tag de cada endpoint). Si no hay red, se sigue sin validar.
-		let endpoint: OpenRouterEndpoint | undefined;
-		const result = await fetchEndpoints(modelId);
-		if (result.kind === "not-found") {
-			return notify(`OpenRouter no tiene el modelo "${modelId}". Revisa el id (ej.: deepseek/deepseek-v4.1-flash-1017).`, "error");
-		}
-		let provider = parsed.provider;
-		if (result.kind === "ok") {
-			cache.endpoints.set(modelId, { at: Date.now(), ok: true, tags: result.endpoints.map(e => e.tag) });
-			if (provider) {
-				const matched = matchProvider(provider, result.endpoints);
-				if (!matched) {
-					const near = suggestProviders(provider, result.endpoints);
-					const shown = (near.length > 0 ? near : result.endpoints.map(e => e.tag)).slice(0, 25);
-					return notify(
-						`"${provider}" no es un proveedor de ${modelId} en OpenRouter.\n${near.length > 0 ? "Parecidos" : "Proveedores validos"}: ${shown.join(", ")}`,
-						"error",
-					);
-				}
-				provider = matched;
-				endpoint = result.endpoints.find(e => e.tag.toLowerCase() === provider!.toLowerCase());
-			}
-		} else if (provider) {
-			notify(`No pude validar el proveedor contra OpenRouter (${result.reason}). Sigo sin validar.`, "warning");
-		}
-
-		// 2) Resolver el modelo con el mismo mecanismo que `--model openrouter/<id>@<proveedor>`.
-		const spec = `openrouter/${modelId}${provider ? `@${provider}` : ""}`;
-		const model = ctx.models.resolve(spec);
-		if (!model || model.provider !== "openrouter" || model.id.toLowerCase() !== modelId.toLowerCase()) {
-			const found = model ? `${model.provider}/${model.id}` : "nada";
-			return notify(
-				`omp no tiene "${modelId}" en su lista de OpenRouter (la busqueda dio ${found}). Prueba \`omp models refresh\` y vuelve a intentar.`,
-				"error",
-			);
-		}
-		if (provider && readPin(model)?.toLowerCase() !== provider.toLowerCase()) {
-			return notify(`omp no pudo fijar el proveedor "${provider}" para ${modelId}.`, "error");
-		}
-
-		// 3) Cambiar el modelo de esta sesion (no toca config.yml).
-		let ok: boolean;
+		prompting = true;
 		try {
-			ok = await pi.setModel(model);
-		} catch (err) {
-			return notify(`No pude cambiar el modelo: ${err instanceof Error ? err.message : String(err)}`, "error");
-		}
-		if (!ok) return notify("No hay API key de OpenRouter configurada (OPENROUTER_API_KEY o /login).", "error");
+			// 1) Validar contra OpenRouter (tag de cada endpoint). Si no hay red, se sigue sin validar.
+			let endpoint: OpenRouterEndpoint | undefined;
+			const result = await fetchEndpoints(modelId);
+			if (result.kind === "not-found") {
+				return notify(`OpenRouter no tiene el modelo "${modelId}". Revisa el id (ej.: deepseek/deepseek-v4.1-flash-1017).`, "error");
+			}
+			let provider = parsed.provider;
+			if (result.kind === "ok") {
+				rememberEndpoints(modelId, result.endpoints);
+				if (provider) {
+					const matched = matchProvider(provider, result.endpoints);
+					if (!matched) {
+						const near = suggestProviders(provider, result.endpoints);
+						const shown = (near.length > 0 ? near : result.endpoints.map(e => e.tag)).slice(0, 25);
+						return notify(
+							`"${provider}" no es un proveedor de ${modelId} en OpenRouter.\n${near.length > 0 ? "Parecidos" : "Proveedores validos"}: ${shown.join(", ")}`,
+							"error",
+						);
+					}
+					provider = matched;
+					endpoint = result.endpoints.find(e => e.tag.toLowerCase() === provider!.toLowerCase());
+				}
+			} else if (provider) {
+				notify(`No pude validar el proveedor contra OpenRouter (${result.reason}). Sigo sin validar.`, "warning");
+			}
 
-		const label = `openrouter/${modelId}${provider ? `@${provider}` : ""}`;
-		const detail = endpoint ? ` (${describeEndpoint(endpoint)})` : "";
-		notify(
-			provider
-				? `Listo: ${label}${detail}\nSolo se usa ese proveedor; si cae, la peticion falla (no pasa a otro).`
-				: `Listo: ${label}\nSin proveedor fijo: OpenRouter elige el endpoint.`,
-		);
+			await applyRouting(ctx, modelId, provider, endpoint);
+		} finally {
+			prompting = false;
+			noteOwnModel(ctx);
+		}
 	}
 }
